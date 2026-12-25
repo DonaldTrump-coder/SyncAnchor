@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.9] - 2026-12-25
+
+### Fixed
+
+- Limit the connection target selector width and truncate long connection names so they do not disrupt the toolbar layout.
+- Box selection in an expanded local folder now uses each entry's own row, so dragging over child files no longer selects the parent folder outside the drag range.
+
 ## [0.0.8] - 2026-10-19
 
 ### Added

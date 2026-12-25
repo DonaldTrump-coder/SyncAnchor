@@ -1120,7 +1120,14 @@
       // still-unflipped children and undo it ("box-select won't select it").
       const hits = [];
       for (const n of localTree.querySelectorAll('.node')) {
-        const b = n.getBoundingClientRect();
+        // A directory node contains its entire expanded subtree, so its own
+        // container rect can cover rows far outside the drag box. Only the
+        // node's visible row represents that node for box-selection.
+        const row = n.querySelector(':scope > .row');
+        const b = row ? row.getBoundingClientRect() : null;
+        if (!b) {
+          continue;
+        }
         if (b.right > r.left && b.left < r.right && b.bottom > r.top && b.top < r.bottom) {
           // Only the node's OWN row counts — a descendant query would hit the
           // first child's checkbox (the tree root has no checkbox of its own).
