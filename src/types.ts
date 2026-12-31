@@ -76,7 +76,7 @@ export type W2EMessage =
     | { type: 'setRemoteBase'; path: string }
     | { type: 'setBackup'; value: boolean }
     | { type: 'preview'; selectedPaths: string[] }
-    | { type: 'cancelPreview' }
+    | { type: 'refresh' }
     | { type: 'upload' }
     | { type: 'retryFailed' }
     | { type: 'readRemoteDir'; dirPath: string }
@@ -94,7 +94,8 @@ export type E2WMessage =
           backup: boolean;
           excludes: string[];
       }
-    | { type: 'connections'; list: ConnectionInfo[]; activeId?: string }
+    | { type: 'connections'; list: ConnectionInfo[]; activeId?: string; connectedId?: string }
+    | { type: 'refreshDone' }
     | { type: 'dir'; dirPath: string; entries: DirEntry[] }
     | { type: 'remoteDir'; dirPath: string; entries: RemoteDirEntry[] }
     | { type: 'homeDir'; path: string }

@@ -13,11 +13,13 @@ import { scanLiveSsh } from './liveSsh';
 
 export class ConnectionManager {
     private live: LiveConnection | null = null;
+    private client: Client | null = null;
+    private last: ConnectionInfo | undefined;
     private home = '';
 
     /**
-     * Connections the user is CURRENTLY connected to: live ssh processes at
-     * the OS level, plus the current remote window (when running inside one).
+     * Connections the user is currently connected to: live SSH processes,
+     * the current remote window, and the plugin's own SFTP session.
      * Config/history candidates are intentionally NOT merged in — the dropdown
      * shows only what is connected right now, and updates as connections change.
      */
@@ -38,6 +40,9 @@ export class ConnectionManager {
             }
         } catch {
             // Non-fatal.
+        }
+        if (this.live && !map.has(this.live.info.id)) {
+            map.set(this.live.info.id, this.live.info);
         }
         return [...map.values()];
     }
@@ -83,6 +88,10 @@ export class ConnectionManager {
 
     get activeInfo(): ConnectionInfo | undefined {
         return this.live?.info;
+    }
+
+    get lastConnectedInfo(): ConnectionInfo | undefined {
+        return this.last;
     }
 
     /**
@@ -204,72 +213,67 @@ export class ConnectionManager {
         if (this.live && this.live.info.id === info.id) {
             return this.live;
         }
-        await this.disconnect();
+        this.disconnect();
 
+        const key = info.keyPath || path.join(os.homedir(), '.ssh', 'id_rsa');
+        const privateKey = fs.existsSync(key) ? fs.readFileSync(key) : undefined;
         const client = new Client();
-        const sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
-            let settled = false;
+        this.client = client;
+        return new Promise<LiveConnection>((resolve, reject) => {
+            const closed = () => fail(new Error('SSH/SFTP session closed'));
+            const timer = setTimeout(() => fail(new Error('SSH/SFTP connection timed out')), 15000);
             const fail = (err: Error) => {
-                if (!settled) {
-                    settled = true;
-                    reject(err);
+                clearTimeout(timer);
+                if (this.client === client) {
+                    this.disconnect();
                 }
+                reject(err);
             };
-            client.once('error', fail);
-
-            const cfg: {
-                host: string;
-                port: number;
-                username: string;
-                readyTimeout: number;
-                privateKey?: Buffer;
-                password?: string;
-            } = {
-                host: info.host,
-                port: info.port,
-                username: info.user,
-                readyTimeout: 15000,
-            };
-            const key = info.keyPath || path.join(os.homedir(), '.ssh', 'id_rsa');
-            if (fs.existsSync(key)) {
-                cfg.privateKey = fs.readFileSync(key);
-            }
-            if (password) {
-                cfg.password = password;
-            }
-
+            client.on('error', fail);
+            client.once('end', closed);
+            client.once('close', closed);
             client.once('ready', () => {
-                client.sftp((err, s) => {
-                    if (settled) {
-                        return;
-                    }
-                    settled = true;
+                client.sftp((err, sftp: SFTPWrapper) => {
                     if (err) {
-                        client.end();
-                        reject(err);
+                        fail(err);
                         return;
                     }
-                    resolve(s);
+                    if (this.client !== client) {
+                        closed();
+                        return;
+                    }
+                    sftp.on('error', fail);
+                    sftp.once('end', closed);
+                    sftp.once('close', closed);
+                    clearTimeout(timer);
+                    this.last = info;
+                    this.live = { info, client, sftp };
+                    resolve(this.live);
                 });
             });
-            client.connect(cfg);
+            try {
+                client.connect({
+                    host: info.host,
+                    port: info.port,
+                    username: info.user,
+                    privateKey,
+                    password,
+                    keepaliveInterval: 15000,
+                    keepaliveCountMax: 3,
+                });
+            } catch (e) {
+                fail(e instanceof Error ? e : new Error(String(e)));
+            }
         });
-
-        this.live = { info, client, sftp };
-        this.home = '';
-        return this.live;
     }
 
-    async disconnect(): Promise<void> {
-        if (this.live) {
-            const c = this.live.client;
-            this.live = null;
-            try {
-                c.end();
-            } catch {
-                // ignore
-            }
-        }
+    disconnect(): void {
+        const client = this.client;
+        this.client = null;
+        this.live = null;
+        this.home = '';
+        // Close the socket even when SSH or SFTP requests have stopped responding.
+        client?.destroy();
     }
 
     /** Expand `~/...` in a remote path using the connected session's $HOME. */
@@ -277,16 +281,12 @@ export class ConnectionManager {
         if (!p.startsWith('~')) {
             return p;
         }
-        if (!this.live) {
+        const live = this.live;
+        if (!live) {
             return p;
         }
         if (!this.home) {
-            this.home = await new Promise<string>((resolve) => {
-                const live = this.live;
-                if (!live) {
-                    resolve('');
-                    return;
-                }
+            const home = await new Promise<string>((resolve) => {
                 live.client.exec('echo -n "$HOME"', (err, stream) => {
                     if (err) {
                         resolve('');
@@ -299,6 +299,10 @@ export class ConnectionManager {
                     stream.on('close', () => resolve(out.trim()));
                 });
             });
+            if (this.live !== live) {
+                return p;
+            }
+            this.home = home;
         }
         return this.home ? p.replace(/^~/, this.home) : p;
     }

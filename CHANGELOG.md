@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.10] - 2026-12-31
+
+### Changed
+
+- The toolbar Refresh button now reconnects to the last successful SSH/SFTP target and reloads the remote file tree. Refresh ends any in-progress transfer and clears the queue so you can preview again.
+
+### Fixed
+
+- Closed SSH or SFTP sessions now clear the plugin's connection state even when a separate SSH process is still running.
+- SSH keepalives detect unresponsive connections, and opening a new SSH/SFTP session has a timeout.
+- Late results from interrupted previews and uploads are discarded after Refresh.
+
 ## [0.0.9] - 2026-12-25
 
 ### Fixed

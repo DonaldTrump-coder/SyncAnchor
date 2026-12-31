@@ -8,7 +8,7 @@ import { pickConnection, pickLocalBase, pickRemoteBase } from './picker';
 import { diffRemote, expandSelection, readRemoteDir, uploadFiles } from './syncEngine';
 import { matchesExclude, relativeToBase } from './relative';
 import { parseGitignore } from './gitignore';
-import { DirEntry, E2WMessage, QueueItem, W2EMessage } from './types';
+import { ConnectionInfo, DirEntry, E2WMessage, QueueItem, W2EMessage } from './types';
 
 export class SyncAnchorPanel {
     static readonly viewType = 'syncAnchor.panel';
@@ -17,8 +17,10 @@ export class SyncAnchorPanel {
     private readonly panel: vscode.WebviewPanel;
     private readonly disposables: vscode.Disposable[] = [];
     private queue: QueueItem[] = [];
-    private uploading = false;
+    private uploadRun?: AbortController;
     private previewGen = 0;
+    private connectionGen = 0;
+    private refreshing = false;
     private gitignoreBase = '';
     private gitignoreMtime = 0;
     private gitignoreMatcher: ((relPath: string, isDir: boolean) => boolean) | undefined;
@@ -97,19 +99,6 @@ export class SyncAnchorPanel {
     private async pushConnections(): Promise<void> {
         try {
             const list = await this.conn.listCandidates();
-            // The SSH session we were connected to is gone (user closed the
-            // terminal / dropped the connection): release the active state so
-            // the indicator turns grey and the buttons disable.
-            const active = this.conn.activeInfo;
-            if (active && !list.some((c) => c.id === active.id)) {
-                this.log(`Connection ${active.label} is no longer live — disconnecting`);
-                await this.conn.disconnect();
-                this.post({
-                    type: 'status',
-                    text: `SSH connection closed — disconnected (${active.label})`,
-                    ok: false,
-                });
-            }
             this.log(
                 `Found ${list.length} connection candidate(s): ` +
                     list
@@ -119,6 +108,7 @@ export class SyncAnchorPanel {
             this.post({
                 type: 'connections',
                 list,
+                connectedId: this.conn.activeInfo?.id,
                 // Prefer the active connection; fall back to the last used one.
                 activeId: this.conn.activeInfo?.id ?? this.ctx.globalState.get<string>('syncAnchor.connId'),
             });
@@ -126,7 +116,7 @@ export class SyncAnchorPanel {
             const msg = e instanceof Error ? e.message : String(e);
             this.log(`Failed to load connections: ${msg}`);
             this.post({ type: 'error', message: `Failed to load connections: ${msg}` });
-            this.post({ type: 'connections', list: [], activeId: undefined });
+            this.post({ type: 'connections', list: [], connectedId: this.conn.activeInfo?.id });
         }
     }
 
@@ -140,10 +130,13 @@ export class SyncAnchorPanel {
                 await this.pushConnections();
                 break;
             case 'connect':
-                await this.connectTo(m.id, m.password);
+                if (!this.refreshing) {
+                    await this.connectTo(m.id, m.password);
+                }
                 break;
             case 'disconnect':
-                await this.conn.disconnect();
+                this.connectionGen++;
+                this.conn.disconnect();
                 this.log('Disconnected');
                 this.sendState();
                 break;
@@ -171,18 +164,14 @@ export class SyncAnchorPanel {
             case 'preview':
                 await this.preview(m.selectedPaths);
                 break;
-            case 'cancelPreview':
-                // Invalidate any in-flight preview so its diff callbacks stop
-                // appending into the queue (e.g. the user hit Refresh mid-run).
-                this.previewGen++;
-                this.queue = [];
-                this.log('Preview cancelled');
+            case 'refresh':
+                await this.refresh();
                 break;
             case 'upload':
                 await this.upload();
                 break;
             case 'retryFailed':
-                if (!this.uploading) {
+                if (!this.uploadRun) {
                     const failed = this.queue.filter((item) => item.status === 'error');
                     if (failed.length) {
                         await this.upload(failed);
@@ -200,8 +189,41 @@ export class SyncAnchorPanel {
 
     // ---- connections ----
 
-    private async connectTo(id: string, password?: string): Promise<void> {
-        const info = (await this.conn.listCandidates()).find((c) => c.id === id);
+    private async refresh(): Promise<void> {
+        if (this.refreshing) {
+            return;
+        }
+        this.refreshing = true;
+        this.connectionGen++;
+        this.previewGen++;
+        if (this.uploadRun) {
+            this.log('Refresh interrupted the upload. Run Preview to check the remote files again.');
+            this.uploadRun.abort();
+            this.uploadRun = undefined;
+        }
+        this.queue = [];
+        const last = this.conn.lastConnectedInfo;
+        this.conn.disconnect();
+        this.sendState();
+        try {
+            const id = last?.id ?? this.ctx.globalState.get<string>('syncAnchor.connId');
+            if (id) {
+                this.log('Refresh: reconnecting SSH/SFTP...');
+                await this.connectTo(id, undefined, last);
+            }
+        } finally {
+            await this.pushConnections();
+            this.refreshing = false;
+            this.post({ type: 'refreshDone' });
+        }
+    }
+
+    private async connectTo(id: string, password?: string, previous?: ConnectionInfo): Promise<void> {
+        const gen = ++this.connectionGen;
+        const info = previous ?? (await this.conn.listCandidates()).find((c) => c.id === id);
+        if (gen !== this.connectionGen) {
+            return;
+        }
         if (!info) {
             this.post({ type: 'error', message: `Unknown connection: ${id}` });
             return;
@@ -209,42 +231,62 @@ export class SyncAnchorPanel {
         try {
             this.post({ type: 'status', text: `Connecting to ${info.label}...`, ok: true });
             this.log(`Connecting to ${info.label}...`);
-            await this.conn.connect(info, password);
-            this.log(`Connected: ${info.label}`);
-            this.post({ type: 'status', text: `Connected: ${info.label}`, ok: true });
-            await this.ctx.globalState.update('syncAnchor.connId', info.id);
-            this.sendState();
-            const base = this.ctx.globalState.get<string>('syncAnchor.remoteBase');
-            if (base) {
-                await this.readRemote(base);
-            } else {
-                // No base set yet: start browsing from the home directory.
-                const home = await this.conn.resolveTilde('~');
-                if (home) {
-                    this.post({ type: 'homeDir', path: home });
+            let live;
+            try {
+                live = await this.conn.connect(info, password);
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e);
+                if (gen !== this.connectionGen || password || !isAuthError(msg)) {
+                    throw e;
                 }
-            }
-        } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            this.log(`Connect failed: ${msg}`);
-            this.post({ type: 'status', text: 'Connect failed', ok: false });
-            if (!password && isAuthError(msg)) {
                 const pw = await vscode.window.showInputBox({
                     prompt: `Password for ${info.label}`,
                     password: true,
                 });
-                if (pw) {
-                    await this.connectTo(id, pw);
-                    return;
+                if (!pw || gen !== this.connectionGen) {
+                    throw e;
                 }
+                live = await this.conn.connect(info, pw);
             }
+            if (gen !== this.connectionGen || this.conn.active !== live) {
+                return;
+            }
+            this.log(`Connected: ${info.label}`);
+            this.post({ type: 'status', text: `Connected: ${info.label}`, ok: true });
+            await this.ctx.globalState.update('syncAnchor.connId', info.id);
+            if (gen !== this.connectionGen) {
+                return;
+            }
+            this.sendState();
+            const base = this.ctx.globalState.get<string>('syncAnchor.remoteBase');
+            if (base) {
+                void this.readRemote(base);
+            } else {
+                // No base set yet: start browsing from the home directory.
+                void this.conn.resolveTilde('~').then((home) => {
+                    if (this.conn.active === live && home && home !== '~') {
+                        this.post({ type: 'homeDir', path: home });
+                    }
+                }).catch((e: unknown) => {
+                    if (this.conn.active === live) {
+                        this.post({ type: 'error', message: `Remote home lookup failed: ${String(e)}` });
+                    }
+                });
+            }
+        } catch (e) {
+            if (gen !== this.connectionGen) {
+                return;
+            }
+            const msg = e instanceof Error ? e.message : String(e);
+            this.log(`Connect failed: ${msg}`);
+            this.post({ type: 'status', text: 'Connect failed', ok: false });
             this.post({ type: 'error', message: msg });
         }
     }
 
     private async chooseConnection(): Promise<void> {
         const picked = await pickConnection(await this.conn.listCandidates(), this.conn.activeInfo?.id);
-        if (picked) {
+        if (picked && !this.refreshing) {
             await this.connectTo(picked.id);
         }
     }
@@ -375,9 +417,15 @@ export class SyncAnchorPanel {
         }
         try {
             const entries = await readRemoteDir(live.sftp, dirPath);
+            if (this.conn.active !== live) {
+                return;
+            }
             entries.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1));
             this.post({ type: 'remoteDir', dirPath, entries });
         } catch (e) {
+            if (this.conn.active !== live) {
+                return;
+            }
             this.post({
                 type: 'error',
                 message: `Remote read failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -432,7 +480,7 @@ export class SyncAnchorPanel {
     }
 
     private async upload(retryItems?: QueueItem[]): Promise<void> {
-        if (this.uploading) {
+        if (this.uploadRun) {
             return;
         }
         const live = this.conn.active;
@@ -445,7 +493,8 @@ export class SyncAnchorPanel {
             this.post({ type: 'error', message: 'Nothing to upload — check files and run Preview first.' });
             return;
         }
-        this.uploading = true;
+        const run = new AbortController();
+        this.uploadRun = run;
         this.post({ type: 'uploadStarted' });
         const cfg = vscode.workspace.getConfiguration('syncAnchor');
         const backup = cfg.get<boolean>('backupBeforeOverwrite', false);
@@ -463,13 +512,36 @@ export class SyncAnchorPanel {
                 backup,
                 chunkSize,
                 concurrency,
-                onProgress: (done, all, current) =>
-                    this.post({ type: 'progress', done, total: all, current }),
-                onFileProgress: (relPath, bytesDone, bytesTotal) =>
-                    this.post({ type: 'fileProgress', relPath, bytesDone, bytesTotal }),
+                signal: run.signal,
+                onProgress: (done, all, current) => {
+                    if (!run.signal.aborted) {
+                        this.post({ type: 'progress', done, total: all, current });
+                    }
+                },
+                onFileProgress: (relPath, bytesDone, bytesTotal) => {
+                    if (!run.signal.aborted) {
+                        this.post({ type: 'fileProgress', relPath, bytesDone, bytesTotal });
+                    }
+                },
             });
+        } catch (e) {
+            if (!run.signal.aborted) {
+                const message = e instanceof Error ? e.message : String(e);
+                this.log(`Upload failed: ${message}`);
+                for (const item of items) {
+                    if (item.status !== 'done' && item.status !== 'skip') {
+                        item.status = 'error';
+                        item.error = message;
+                    }
+                }
+            }
         } finally {
-            this.uploading = false;
+            if (this.uploadRun === run) {
+                this.uploadRun = undefined;
+            }
+        }
+        if (run.signal.aborted) {
+            return;
         }
         const ok = items.filter((i) => i.status === 'done').length;
         const err = items.filter((i) => i.status === 'error').length;

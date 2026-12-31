@@ -33,6 +33,7 @@
     previewing: true, // streaming preview rows are accepted while true
     transferActive: false,
     uploadCompleted: false,
+    refreshing: false,
   };
 
   const localChildren = new Map(); // dirPath -> children container element
@@ -174,12 +175,20 @@
 
   window.addEventListener('message', (ev) => {
     const m = ev.data;
+    if (state.refreshing && ['queue', 'queueItem', 'uploadStarted', 'uploadDone', 'progress', 'fileProgress'].includes(m.type)) {
+      return;
+    }
     switch (m.type) {
       case 'state':
         applyState(m);
         break;
       case 'connections':
-        renderConnections(m.list, m.activeId);
+        renderConnections(m.list, m.activeId, m.connectedId);
+        break;
+      case 'refreshDone':
+        state.refreshing = false;
+        updateButtons();
+        appendLog(state.connected ? '⟳ Refreshed — SSH/SFTP reconnected' : '⟳ Refreshed — no active connection');
         break;
       case 'dir':
         renderLocalDir(m.dirPath, m.entries);
@@ -308,7 +317,7 @@
 
   // ---------- connections ----------
 
-  function renderConnections(list, activeId) {
+  function renderConnections(list, activeId, connectedId) {
     connSelect.innerHTML = '';
     appendLog('ℹ Connection list loaded: ' + list.length + ' candidate(s)');
     if (!list.length) {
@@ -328,23 +337,16 @@
       const idx = list.findIndex((c) => c.id === activeId);
       connSelect.selectedIndex = idx >= 0 ? idx : 0; // default to active, else first
     }
-    btnConnect.disabled = !connSelect.value;
-
-    // Fallback check: if we were connected but the active session is no longer
-    // in the live list (SSH closed), turn the indicator grey and disable the
-    // sync buttons. The extension normally sends a status first; this guards
-    // the UI even if that message is missed.
-    const stillConnected = state.connected && list.some((c) => c.id === (activeId || state.connId));
-    if (state.connected && !stillConnected) {
+    if (state.connected && connectedId !== state.connId) {
       state.connected = false;
       setStatus('Not connected: SSH session closed', false);
-      updateButtons();
       // The remote reference tree is meaningless without a live session —
       // clear it so stale listings cannot be mistaken for fresh ones.
       remoteTree.innerHTML = '<div class="placeholder">Disconnected — connect via ssh to browse.</div>';
       remoteChildren.clear();
       appendLog('⚠ SSH session closed — disconnected');
     }
+    updateButtons();
   }
 
   // ---------- local tree ----------
@@ -922,10 +924,12 @@
   // ---------- buttons ----------
 
   function updateButtons() {
-    btnConnect.disabled = !connSelect.value;
-    btnPreview.disabled = !state.connected || state.selected.size === 0 || state.pendingCollects.size > 0;
-    btnUpload.disabled = !state.connected || state.queue.length === 0;
+    btnRefresh.disabled = state.refreshing;
+    btnConnect.disabled = state.refreshing || !connSelect.value;
+    btnPreview.disabled = state.refreshing || !state.connected || state.selected.size === 0 || state.pendingCollects.size > 0;
+    btnUpload.disabled = state.refreshing || !state.connected || state.queue.length === 0;
     btnRetryFailed.disabled =
+      state.refreshing ||
       !state.connected ||
       state.transferActive ||
       !state.uploadCompleted ||
@@ -935,7 +939,7 @@
   // ---------- events ----------
 
   connSelect.addEventListener('change', () => {
-    btnConnect.disabled = !connSelect.value;
+    updateButtons();
   });
 
   btnConnect.addEventListener('click', () => {
@@ -1018,23 +1022,19 @@
   });
 
   btnRefresh.addEventListener('click', () => {
-    // Clear the finished transfer queue and the stale selection on refresh so
-    // a fresh Preview starts clean (no leftover checked files). Also cancel any
-    // in-flight streaming preview: its rows must not reappear after the clear.
+    state.refreshing = true;
     state.previewing = false;
+    state.transferActive = false;
     state.uploadCompleted = false;
-    post({ type: 'cancelPreview' });
-    state.queue = [];
+    state.homeDir = undefined;
+    progress.hidden = true;
     renderQueue([], 'result');
     clearSelection();
+    post({ type: 'refresh' });
     if (state.localBase) {
       post({ type: 'readDir', dirPath: state.localBase });
     }
-    if (state.remoteBase && state.connected) {
-      post({ type: 'readRemoteDir', dirPath: state.remoteBase });
-    }
-    post({ type: 'getConnections' });
-    appendLog('⟳ Refreshed');
+    appendLog('⟳ Refreshing...');
   });
 
   btnLogClear.addEventListener('click', () => {

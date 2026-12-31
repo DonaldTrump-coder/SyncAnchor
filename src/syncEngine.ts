@@ -145,9 +145,10 @@ export async function uploadFiles(
         /** SFTP write pipeline: chunk size in bytes and concurrent in-flight chunks. */
         chunkSize: number;
         concurrency: number;
+        signal?: AbortSignal;
     },
 ): Promise<void> {
-    const { backup, onProgress, onFileProgress, chunkSize, concurrency } = opts;
+    const { backup, onProgress, onFileProgress, chunkSize, concurrency, signal } = opts;
     const backupRoot = backup ? await prepareBackupRoot(sftp) : undefined;
     let done = 0;
     const reportDone = (it: QueueItem) => {
@@ -155,6 +156,9 @@ export async function uploadFiles(
         onProgress(done, items.length, it.relPath);
     };
     const uploadOne = async (it: QueueItem, fileConcurrency: number) => {
+        if (signal?.aborted) {
+            return;
+        }
         try {
             if (backupRoot && it.status === 'overwrite') {
                 await backupRemote(sftp, backupRoot, it.remotePath, it.relPath);
@@ -172,7 +176,7 @@ export async function uploadFiles(
         reportDone(it);
     };
 
-    for (let i = 0; i < items.length;) {
+    for (let i = 0; i < items.length && !signal?.aborted;) {
         const it = items[i];
         if (it.status === 'skip') {
             it.status = 'done';
